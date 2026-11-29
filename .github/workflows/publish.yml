@@ -50,7 +50,7 @@ jobs:
 
 
 
-      - run: pip install --quiet --upgrade matplotlib pandas yfinance curl_cffi
+      - run: pip install --quiet --upgrade matplotlib pandas yfinance curl_cffi -r requirements-sessions.txt
 
 
 

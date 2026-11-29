@@ -8,13 +8,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 
 import news as news_mod
 
-KST = dt.timezone(dt.timedelta(hours=9))
+from asset_sessions import KST, calendar
+from report_data import (build_view, can_review, chart_path, fact_table, model_data,
+                         status_report, verified_moves)
 HOST = "https://generativelanguage.googleapis.com"
-YIELD_KEYS = {"US13W", "US5Y", "US10Y", "US30Y"}
 DRAFT = os.environ.get("PUBLISH_DRAFT", "true").lower() == "true"
 
 COMMON = """당신은 한국어 금융 블로그의 필자다.
@@ -34,7 +34,7 @@ COMMON = """당신은 한국어 금융 블로그의 필자다.
 - 수치를 처음 제시할 때 기준을 밝힌다. (예: "직전 거래일 종가 대비")
 - 단, 표 아래에 들어가는 "※ 위 수치는 ... 수집 시점 기준이며 ..." 형태의 안내 문구는 절대 쓰지 않는다.
   이 문구는 발행 직전에 코드가 자동으로 삽입하므로, 본문에 쓰면 같은 문장이 두 번 나온다.
-- 금리는 반드시 bp(베이시스포인트)로 표기하고 %로 쓰지 않는다.
+- 금리 수준은 %, 금리 변동은 bp(베이시스포인트)로 쓴다.
 - 국내 금융시장에서 실제로 쓰는 표준 용어만 사용한다. 사전에 없는 조어나 어색한 한자 조합을
   절대 만들지 않는다. 애매하면 쉬운 우리말로 풀어 쓴다.
   허용: 안전자산 선호, 위험자산 선호, 차익실현, 순환매, 되돌림, 커브 스티프닝, 커브 플래트닝,
@@ -42,13 +42,13 @@ COMMON = """당신은 한국어 금융 블로그의 필자다.
 - 전문용어는 처음 나올 때 괄호로 짧게 풀어준다.
 
 시간 규칙 — 정규장과 시간외를 절대 섞지 않는다:
-- 뉴스에는 [장중] [마감후] 표시가 붙어 있다. 코드가 정규장 마감 시각과 보도 시각을 대조해 붙인 값이다.
+- 뉴스에는 [개장전] [장중] [마감후] 표시가 붙을 수 있다. 코드가 정규장 마감 시각과 보도 시각을 대조해 붙인 값이다.
 - [마감후] 뉴스의 주가 반응은 시간외 거래(정규장이 끝난 뒤 이뤄지는 거래)이며, 오늘 종가에는
   반영되지 않았다. 반드시 "시간외 거래에서", "다음 거래일에 반영될 전망" 같은 표현으로 구분한다.
 - 실적 발표는 대개 장 마감 후에 나온다. 마감 후 실적에 따른 급등락을 그날 종가 하락의 원인으로
   적으면 사실관계 오류다. 이런 실수를 하지 않는다.
-- 제공된 스냅샷 데이터는 정규장 종료 시점까지만 담고 있다. 개별 종목 등락률은 데이터에 없으므로
-  기사에 적힌 수치만 인용하고, 그것이 정규장인지 시간외인지 반드시 밝힌다.
+- 종목별 observation_date가 그 지표의 기준일이다. 확인된 등락 명단에 없는 지표의
+  수치·방향·원인과 장중 경로를 추정하지 않는다. 서로 다른 날짜의 움직임을 같은 날 반응으로 묶지 않는다.
 
 소수점 규칙:
 - 등락률과 bp는 소수점 첫째 자리까지만 쓴다. (-1.5%, +13.5%, +1.8bp)
@@ -72,8 +72,8 @@ labels는 해시태그로 쓰인다. 공백 없는 한글 키워드 4~5개를 �
 summary3은 텔레그램용 3줄 요약이며 각 45자 내외."""
 
 STRUCT = """
-[1] 맨 위 주요 지표 <table>. 첫 행 머리글은 (지표 / 종가 / 전 거래일 대비).
-    주가지수는 %, 금리는 bp, 환율·유가·금은 % 로 표기하고 모두 소수점 첫째 자리까지만 쓴다.
+[1] 숫자 표와 수집 기준은 코드가 삽입한다. 본문에 주요 지표 표를 생성하지 않는다.
+    아래 영역 중 확인된 등락과 뉴스 근거가 함께 있는 영역만 다룬다.
 
 [2] <h2>시장을 움직인 3가지 요인</h2>
     <h3>1. [주식] 이슈 제목</h3>
@@ -97,23 +97,6 @@ STRUCT = """
 본문 전체 3,500자 안팎. 이 두 부분으로만 구성하고 다른 섹션은 만들지 않는다."""
 
 MARKET_SYSTEM = COMMON + "\n\n새벽 미국시장 데이터와 뉴스 헤드라인을 받아 아침 리뷰를 쓴다." + STRUCT
-
-NEWS_SYSTEM = COMMON + """
-
-오늘은 미국장 휴장일이다. 시황 대신 지난 48시간의 주요 금융·경제 뉴스를 정리한다.
-[뉴스 헤드라인]에 실제로 있는 내용만 쓴다.
-
-[1] <h2>주말 시장을 움직인 3가지 요인</h2>
-    <h3>1. [분야] 뉴스 제목</h3>
-    <p>1) 현황: 무슨 일이 있었는지 한두 문장</p>
-    <p>2) 원인</p>
-    <ul><li>...</li><li>...</li><li>...</li></ul>
-    <p>3) 해석</p>
-    <ul><li>...</li><li>...</li><li>...</li></ul>
-
-    분야는 통화정책·경제지표·기업·지정학·원자재 중 실제로 중요했던 것으로 고른다.
-    해석은 불릿 3~4개로 두텁게 쓴다. 본문 전체 3,000자 안팎.
-    지표 표는 넣지 않는다. 이 한 부분으로만 구성한다."""
 
 # ---------- 서식 ----------
 TABLE = 'style="width:100%;border-collapse:collapse;font-size:15px;margin:18px 0 6px;"'
@@ -265,16 +248,15 @@ def style_html(html: str) -> str:
     return html
 
 
-def insert_section_charts(html: str, now_kst) -> str:
+def insert_section_charts(html: str, view) -> str:
     """[주식] 이슈 아래에 주가 차트, [채권] 이슈 아래에 금리 차트를 넣는다."""
     repo = os.environ.get("GITHUB_REPOSITORY", "")
     if not repo:
         return html
 
     def img(kind: str) -> str:
-        f = Path("charts") / f"{now_kst:%Y-%m-%d}-{kind}.png"
-        if not f.exists():
-            print(f"[chart] 없음: {f.name}")
+        f = chart_path(kind, view)
+        if f is None or not f.exists():
             return ""
         url = f"https://raw.githubusercontent.com/{repo}/main/charts/{f.name}"
         return (f'<img src="{url}" {IMG}>'
@@ -292,27 +274,6 @@ def insert_section_charts(html: str, now_kst) -> str:
         pos = body.find(HR)          # 해석 박스 뒤 구분선 = 이슈 블록의 끝
         parts[i + 1] = body[:pos] + tag + body[pos:] if pos != -1 else body + tag
     return "".join(parts)
-
-
-def strip_basis_note(html: str) -> str:
-    """모델이 기준 시점 안내 문구를 직접 써넣었으면 지운다. 코드가 따로 넣기 때문."""
-    pat = re.compile(r"(?is)<p[^>]*>\s*※[^<]{0,120}?(?:수집\s*시점|시점\s*기준|종가\s*대비)[^<]{0,120}?</p>")
-    cleaned, n = pat.subn("", html)
-    if n:
-        print(f"[clean] 본문에 중복된 기준시점 문구 {n}건 제거")
-    return cleaned
-
-
-def basis_note(snaps: list) -> str:
-    if not snaps:
-        return ""
-    try:
-        ts = dt.datetime.fromisoformat(snaps[-1]["ts_kst"])
-        stamp = f"{ts:%Y년 %m월 %d일 %H:%M} KST"
-    except Exception:
-        stamp = snaps[-1].get("ts_kst", "")
-    return (f'<p {NOTE}>※ 위 수치는 {stamp} 수집 시점 기준이며, '
-            f'등락은 직전 거래일 종가 대비입니다.</p>')
 
 
 def http_json(url, body=None, timeout=300, headers=None, raw=None):
@@ -399,58 +360,12 @@ def try_generate(key, ver, candidates, system, prompt):
     return None, None
 
 
-def load_snapshots(date_kst):
-    path = Path("snapshots") / f"{date_kst:%Y-%m-%d}.jsonl"
-    if not path.exists():
-        files = sorted(Path("snapshots").glob("*.jsonl"))
-        if not files:
-            return [], ""
-        path = files[-1]
-    snaps = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    for rec in snaps:
-        for k, v in rec.get("data", {}).items():
-            if k in YIELD_KEYS and v.get("last") is not None and v.get("prev_close"):
-                v["chg_bp"] = round((v["last"] - v["prev_close"]) * 100, 1)
-                v.pop("chg_pct", None)
-            elif v.get("chg_pct") is not None:
-                v["chg_pct"] = round(v["chg_pct"], 1)
-    return snaps, path.stem
-
-
 BASE_TAGS = [
     "미국증시", "뉴욕증시", "해외주식", "미국주식", "S&P500", "나스닥", "다우존스",
     "국채금리", "미국채", "채권시장", "환율", "원달러환율", "달러인덱스", "국제유가",
     "WTI", "금시세", "비트코인", "연준", "FOMC", "기준금리", "인플레이션", "경제지표",
     "반도체", "빅테크", "증시전망", "시황", "재테크", "자산배분", "투자공부", "시장동향",
 ]
-
-TREND_KEYS = ["S&P500", "NASDAQ", "DOW", "RUSSELL2000", "VIX", "US10Y", "US30Y",
-               "DXY", "USDKRW", "WTI", "GOLD", "SMH", "XLK", "XLF", "XLE", "BTC"]
-
-
-def load_recent_days(n: int = 6) -> list:
-    """최근 n개 거래일의 마지막 스냅샷만 뽑아 흐름 비교용으로 만든다."""
-    out = []
-    for f in sorted(Path("snapshots").glob("*.jsonl"))[-n:]:
-        lines = [l for l in f.read_text(encoding="utf-8").splitlines() if l.strip()]
-        if not lines:
-            continue
-        last = json.loads(lines[-1])
-        row = {}
-        for k, v in last.get("data", {}).items():
-            if k not in TREND_KEYS or v.get("last") is None:
-                continue
-            cell = {"last": v["last"]}
-            if v.get("chg_bp") is not None:
-                cell["bp"] = v["chg_bp"]
-            elif v.get("chg_pct") is not None:
-                cell["pct"] = v["chg_pct"]
-            row[k] = cell
-        if row:
-            out.append({"date": f.stem, "data": row})
-    print(f"[trend] 최근 {len(out)}개 거래일 확보")
-    return out
-
 
 def previous_post_text(limit: int = 1400) -> str:
     """블로그의 직전 글을 가져와 텍스트로 만든다. 실패해도 빈 문자열."""
@@ -505,65 +420,61 @@ def send_telegram(text):
         r.read()
 
 
-def main():
-    key = os.environ["GEMINI_API_KEY"]
-    now_kst = dt.datetime.now(dt.timezone.utc).astimezone(KST)
-    snaps, _ = load_snapshots(now_kst.date())
-    market = now_kst.weekday() in (1, 2, 3, 4, 5) and len(snaps) >= 4
-    print(f"[mode] {'시장리뷰' if market else '뉴스'} / 스냅샷 {len(snaps)}건 / 초안={DRAFT}")
-
-    cutoff = None
-    if snaps:
-        try:
-            cutoff = dt.datetime.fromisoformat(snaps[-1]["ts_kst"]).astimezone(dt.timezone.utc)
-            print(f"[cutoff] 정규장 마감 기준 {cutoff:%Y-%m-%d %H:%M}Z 이후 = 마감후")
-        except Exception:
-            cutoff = None
-    news_block = news_mod.as_prompt(news_mod.collect(snaps), cutoff=cutoff)
+def compose(view, key):
+    market = can_review(view)
+    movers = verified_moves(view)
+    if not market:
+        result = status_report(view)
+        if view["us_phase"] == "holiday":
+            # A deterministic holiday bulletin cannot reframe an old market move.
+            # Keep the existing news function, with dated, attributed headlines.
+            asof = dt.datetime.fromisoformat(view["asof"])
+            headlines = []
+            for item in news_mod.collect([{"data": movers}]).get("items", []):
+                when = item.get("when")
+                if not when or not asof - dt.timedelta(hours=48) <= when <= asof:
+                    continue
+                source = htmllib.escape(item.get("source") or "출처 미표기")
+                headline = htmllib.escape(item["title"])
+                headlines.append(f"<li>{when.astimezone(KST):%m/%d %H:%M} KST · {source} · {headline}</li>")
+                if len(headlines) == 6:
+                    break
+            if headlines:
+                result["html"] += "<h2>최근 보도</h2><ul>" + "".join(headlines) + "</ul>"
+        return result, False
+    opened = calendar("XNYS").session_open(view["us_day"]).to_pydatetime()
+    news_block = news_mod.as_prompt(news_mod.collect([{"data": movers}]),
+                                    cutoff=view["us_close"], opened=opened)
     if not news_block:
-        news_block = "(뉴스를 가져오지 못했습니다. 원인을 추측하지 말고 확인되지 않았다고 쓰세요.)"
-
-    trend = load_recent_days()
-    trend_block = json.dumps(trend, ensure_ascii=False) if trend else ""
-    prev = previous_post_text()
-
+        news_block = "확인된 뉴스 근거 없음."
     ver, names = list_models(key)
-    cands = rank(names)
-
-    if market:
-        prompt = (f"오늘은 {now_kst:%Y년 %m월 %d일} 한국시간 아침이다.\n\n"
-                  f"[장중 스냅샷 {len(snaps)}건] ts_kst는 수집 시각(KST), "
-                  f"chg_bp는 bp 단위 변동, prev_close는 직전 거래일 종가다. "
-                  f"마지막 스냅샷이 사실상 종가다.\n"
-                  + json.dumps(snaps, ensure_ascii=False))
-        if trend_block:
-            prompt += ("\n\n[최근 거래일 추이] 각 날짜의 마지막 스냅샷이다. "
-                       "pct는 그날의 전일 대비 %, bp는 금리의 전일 대비 변동이다. "
-                       "며칠째 이어지는 흐름인지, 최근 누적으로 얼마나 움직였는지 본문에 반영하라.\n"
-                       + trend_block)
+    payload = model_data(view)
+    prompt = (f"한국시간 {view['asof']}. 종목별 관측일과 확인된 일간 등락이다.\n"
+              + json.dumps(payload, ensure_ascii=False))
+    # An older article can contain unverified market claims; use it only
+    # when all the instruments in this review have a fresh daily return.
+    if len(movers) == len(view["rows"]):
+        prev = previous_post_text()
         if prev:
-            prompt += f"\n\n[어제 글] 어제 발행한 글이다. 해석에서 짚은 조건이 오늘 어떻게 되었는지 확인하라.\n{prev}"
-        prompt += f"\n\n[뉴스] 지난 48시간 수집분이다. 원인은 반드시 여기에 근거해 쓴다.\n{news_block}"
-        system, mode = MARKET_SYSTEM, "시장리뷰"
-    else:
-        prompt = f"오늘은 {now_kst:%Y년 %m월 %d일} 한국시간 아침이다. 미국장 휴장 구간이다.\n"
-        if prev:
-            prompt += f"\n[어제 글]\n{prev}\n"
-        prompt += f"\n[뉴스] 지난 48시간 수집분이다. 여기 있는 내용만 쓴다.\n{news_block}"
-        system, mode = NEWS_SYSTEM, "뉴스"
+            prompt += f"\n[직전 글, 과거 맥락]\n{prev}"
+    prompt += f"\n[뉴스 헤드라인]\n{news_block}"
+    report, _ = try_generate(key, ver, rank(names), MARKET_SYSTEM, prompt)
+    if not report:
+        return None, market
+    report["html"] = fact_table(view) + report["html"]
+    return report, market
 
-    report, used = try_generate(key, ver, cands, system, prompt)
+
+def main():
+    now_kst = dt.datetime.now(KST)
+    view = build_view(now_kst)
+    report, market = compose(view, os.environ.get("GEMINI_API_KEY"))
     if report is None:
         send_telegram("⚠️ 오늘 리포트 생성 실패 (API 한도 초과로 보임). 발행을 건너뜁니다.")
         return
-
-    print(f"[model] {used} / [mode] {mode}")
     body = style_html(report["html"])
     if market:
-        body = strip_basis_note(body)
-        note = basis_note(snaps)
-        body = body.replace("</table>", "</table>" + note, 1) if "</table>" in body else note + body
-        body = insert_section_charts(body, now_kst)
+        body = insert_section_charts(body, view)
 
     raw_tags = (report.get("labels") or []) + BASE_TAGS
     seen, tags_list = set(), []

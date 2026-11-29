@@ -9,6 +9,9 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import yfinance as yf
 
+from asset_sessions import INSTRUMENTS, KST, close_at
+from report_data import build_view, chart_path
+
 OUT = Path("charts")
 YEARS = 3
 SHADE_DAYS = 30
@@ -27,26 +30,31 @@ DPI = 150
 
 def download(tickers):
     df = yf.download(tickers, period=f"{YEARS}y", interval="1d",
-                     progress=False, auto_adjust=False, threads=False)
+                     progress=False, auto_adjust=False, threads=False, ignore_tz=True)
     if df.empty:
         return pd.DataFrame()
     close = df["Close"]
     return close.to_frame() if isinstance(close, pd.Series) else close
 
 
-def series(close, ticker):
+def series(close, name, view):
+    ticker, rule = INSTRUMENTS[name]
+    row = view["rows"][name]
     if ticker in getattr(close, "columns", []):
         s = close[ticker]
     else:
         try:
-            s = yf.Ticker(ticker).history(period=f"{YEARS}y")["Close"]
+            s = yf.Ticker(ticker).history(period=f"{YEARS}y", auto_adjust=False)["Close"]
         except Exception:
             return None
     s = s.dropna()
-    if len(s) < 30:
-        return None
     if getattr(s.index, "tz", None) is not None:
         s.index = s.index.tz_localize(None)
+    day = dt.date.fromisoformat(row["observation_date"])
+    s = s.sort_index().loc[lambda x: ~x.index.duplicated(keep="last")]
+    s = s[[d.date() <= day and close_at(rule, d.date()) is not None for d in s.index]]
+    if len(s) < 30 or s.index[-1].date() != day or round(float(s.iloc[-1]), 4) != row["last"]:
+        return None
     return s
 
 
@@ -79,10 +87,10 @@ def endpoint_dot(ax, s, color):
                zorder=5, clip_on=False)
 
 
-def equity(close, path):
-    a = series(close, "^GSPC")
-    b = series(close, "^IXIC")
-    if a is None:
+def equity(close, path, view):
+    a = series(close, "S&P500", view)
+    b = series(close, "NASDAQ", view)
+    if a is None or b is None:
         return False
 
     fig, ax = plt.subplots(figsize=FIGSIZE, dpi=DPI)
@@ -112,8 +120,8 @@ def equity(close, path):
     return True
 
 
-def bond(close, path):
-    s = series(close, "^TNX")
+def bond(close, path, view):
+    s = series(close, "US10Y", view)
     if s is None:
         return False
 
@@ -135,11 +143,15 @@ def bond(close, path):
 
 
 def main():
-    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).date()
+    view = build_view(dt.datetime.now(KST))
+    jobs = [(fn, chart_path(kind, view)) for kind, fn in (("equity", equity), ("bond", bond))]
+    if not any(path for _, path in jobs):
+        return
     OUT.mkdir(exist_ok=True)
     close = download(["^GSPC", "^IXIC", "^TNX"])
-    equity(close, OUT / f"{today:%Y-%m-%d}-equity.png")
-    bond(close, OUT / f"{today:%Y-%m-%d}-bond.png")
+    for draw, path in jobs:
+        if path:
+            draw(close, path, view)
 
 
 if __name__ == "__main__":
