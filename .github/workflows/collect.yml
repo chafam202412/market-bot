@@ -4,6 +4,8 @@ on:
   schedule:
     # UTC 15:00~21:30 = KST 00:00~06:30, 30분 간격 (미국 정규장 요일 기준 월~금)
     - cron: '*/30 15-21 * * 1-5'
+    # KST 09:35 every day: previous UTC BTC bar, London FX day and NY DXY cutoff.
+    - cron: '35 0 * * *'
   workflow_dispatch:
 
 permissions:
@@ -21,7 +23,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install --quiet yfinance
+      - run: pip install --quiet -r requirements-sessions.txt yfinance
       - run: python scripts/collect.py
       - name: commit snapshot
         run: |

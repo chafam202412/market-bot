@@ -1,4 +1,5 @@
 """스냅샷 -> Gemini 리포트 생성 -> 텔레그램 전송 (블로그 발행 전 테스트용)."""
+import argparse
 import datetime as dt
 import html as htmllib
 import json
@@ -9,9 +10,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KST = dt.timezone(dt.timedelta(hours=9))
+from asset_sessions import KST
+from report_data import build_view, can_review, fact_table, model_data, status_report
 HOST = "https://generativelanguage.googleapis.com"
-YIELD_KEYS = {"US13W", "US5Y", "US10Y", "US30Y"}
 
 SYSTEM = """당신은 한국어 금융 블로그의 필자다. 새벽 미국시장 데이터를 받아 아침 리뷰를 쓴다.
 독자는 금융 전문가가 아니라 일반 투자자다. 글을 다 읽고 나면 "아, 이래서 시장이 이렇게 움직였구나"
@@ -34,13 +35,14 @@ SYSTEM = """당신은 한국어 금융 블로그의 필자다. 새벽 미국시�
 {"title": "...", "html": "...", "summary3": ["...", "...", "..."], "labels": ["..."]}
 
 html 본문은 <h2>, <h3>, <p>, <table>, <tr>, <td>, <ul>, <li>만 사용한다.
-아래 세 부분으로만 구성하고, 그 밖의 섹션은 만들지 않는다.
+마감표는 코드가 삽입한다. 본문은 검증된 종목의 시황과 확인된 일정으로 구성한다.
 
-[1] 맨 위 주요 지표 <table>. 첫 행은 머리글(지표/종가/등락).
-    주가지수는 %, 금리는 bp, 환율·유가·금은 % 로 표기.
+종목별 observation_date가 그 지표의 유일한 기준일이다. 명단에서 빠진 지표에는
+수치·방향·원인을 부여하지 않는다. 날짜가 다른 자산의 움직임을 같은 날의 반응으로 묶지 않는다.
+장중 경로나 거래일 연속 횟수를 스냅샷으로 추정하지 않는다. 표는 생성하지 않는다.
 
 [2] <h2>시장을 지배한 핵심 이슈 3가지</h2>
-    이슈는 반드시 아래 세 영역을 하나씩 맡는다. 순서와 말머리를 그대로 지킨다.
+    확인된 등락이 있는 영역만 다룬다. 해당 영역의 근거가 없으면 생략한다.
     <h3>1. [주식] 이슈 제목</h3>
     <p>1) 현황: 한두 문장</p>
     <p>2) 원인</p>
@@ -108,22 +110,6 @@ def rank(names: list[str]) -> list[str]:
                 1 if ("preview" in n or "exp" in n) else 0, -ver, n)
 
     return sorted(names, key=score)
-
-
-def latest_snapshot_file() -> Path:
-    files = sorted(Path("snapshots").glob("*.jsonl"))
-    if not files:
-        raise SystemExit("snapshots 폴더가 비어 있습니다. collect를 먼저 실행하세요.")
-    return files[-1]
-
-
-def add_bp(snaps: list) -> list:
-    for rec in snaps:
-        for k, v in rec.get("data", {}).items():
-            if k in YIELD_KEYS and v.get("last") is not None and v.get("prev_close"):
-                v["chg_bp"] = round((v["last"] - v["prev_close"]) * 100, 1)
-                v.pop("chg_pct", None)
-    return snaps
 
 
 def extract_json(text: str) -> dict:
@@ -246,35 +232,35 @@ def send_telegram(text: str) -> None:
     print(f"[telegram] {len(chunks)}개 메시지 전송")
 
 
-def main() -> None:
-    key = os.environ["GEMINI_API_KEY"]
-    now_kst = dt.datetime.now(dt.timezone.utc).astimezone(KST)
-
-    path = latest_snapshot_file()
-    snaps = add_bp(
-        [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    )
-    print(f"[data] {path.name}, 스냅샷 {len(snaps)}건")
-
+def compose(view, key):
+    if not can_review(view):
+        return status_report(view)
     ver, names = list_models(key)
-    ranked = rank(names)
-    print(f"[api] {ver} / 시도 순서: {', '.join(n.split('/')[-1] for n in ranked[:5])}")
+    prompt = (f"한국시간 {view['asof']} 기준이다. 관측일별 검증 수치만 사용한다.\n"
+              + json.dumps(model_data(view), ensure_ascii=False)
+              + "\n향후 일정은 검색으로 확인된 내용만 쓴다.")
+    result = generate(key, ver, rank(names), prompt)
+    result["html"] = fact_table(view) + result["html"]
+    return result
 
-    prompt = (
-        f"오늘은 {now_kst:%Y년 %m월 %d일} 한국시간 아침이다.\n"
-        f"[장중 스냅샷 {len(snaps)}건] 금리 항목의 chg_bp는 bp 단위 변동이다.\n"
-        + json.dumps(snaps, ensure_ascii=False)
-        + "\n\n마지막 스냅샷이 사실상 종가다. 장중 흐름의 변화도 해석에 반영하라."
-        + "\n향후 일정은 검색으로 실제 발표 예정일을 확인한 것만 쓴다."
-    )
 
-    report = generate(key, ver, ranked, prompt)
-    print(f"[title] {report['title']}")
-
-    head = (
-        f"<b>{htmllib.escape(report['title'])}</b>\n\n"
-        + "\n".join(f"▸ {htmllib.escape(s)}" for s in report["summary3"])
-    )
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--preview", action="store_true", help="local JSON only; no network calls")
+    parser.add_argument("--as-of", type=dt.datetime.fromisoformat, help="ISO timestamp with offset (preview)")
+    parser.add_argument("--snapshots", type=Path, default=Path("snapshots"))
+    args = parser.parse_args()
+    if args.as_of and (not args.preview or args.as_of.utcoffset() is None):
+        parser.error("--as-of requires --preview and an explicit UTC offset")
+    view = build_view(args.as_of or dt.datetime.now(KST), args.snapshots)
+    if args.preview:
+        print(json.dumps({"us_day": view["us_day"], "us_phase": view["us_phase"],
+                          "review": can_review(view), "rows": view["rows"],
+                          "history": view["history"]}, ensure_ascii=False, indent=2))
+        return
+    report = compose(view, os.environ.get("GEMINI_API_KEY"))
+    head = (f"<b>{htmllib.escape(report['title'])}</b>\n\n"
+            + "\n".join(f"▸ {htmllib.escape(s)}" for s in report["summary3"]))
     send_telegram(head + "\n\n" + html_to_telegram(report["html"]))
 
 
